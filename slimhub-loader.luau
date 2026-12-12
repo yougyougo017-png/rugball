@@ -331,7 +331,9 @@ local function credentialHash(value)
 	if isSha256(value) then
 		return value:upper()
 	end
-	return sha256(value)
+	-- keys are short; use the pure implementation so the digest always matches
+	-- the server even if the executor's crypt API has a different argument order.
+	return pureSha256(value)
 end
 
 local function loadCachedKey()
@@ -632,11 +634,13 @@ local function parseVaultResponse(body)
 		return nil, string.format("size %d, expected %s", #rest, tostring(bytes))
 	end
 	local digest = sha256(rest)
-	if not digest then
-		return nil, "sha256 unavailable"
-	end
 	if digest ~= sha:upper() then
-		return nil, "sha256 mismatch"
+		-- a misbehaving executor hash must not break delivery; re-check with
+		-- the pure implementation before rejecting the payload.
+		digest = pureSha256(rest)
+		if digest ~= sha:upper() then
+			return nil, "sha256 mismatch"
+		end
 	end
 	return rest, nil, build, sha
 end
