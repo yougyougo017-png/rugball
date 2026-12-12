@@ -502,12 +502,18 @@ local function promptForKey(message)
 end
 
 local function authenticate(key)
-	local status, body = httpCall("/api/auth", {
-		key = key or "",
+	local keyHash = key and sha256(key) or nil
+	local fields = {
 		place = place,
 		user = user,
 		job = job,
-	})
+	}
+	if keyHash then
+		fields.keyHash = keyHash
+	else
+		fields.key = key or ""
+	end
+	local status, body = httpCall("/api/auth", fields)
 	local data = decodeJson(body)
 	if data and data.error and (status == 0 or status == 200) then
 		if data.error == "key_required" or data.error == "invalid_key" then
