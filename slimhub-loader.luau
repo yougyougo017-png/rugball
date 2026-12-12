@@ -2,28 +2,28 @@
 	SLIMHUB VAULT - private loader
 
 	The hub is never public: this loader asks the vault for a short-lived
-	token, uses it to fetch the sealed hub, verifies the response, and only
-	then compiles it. Reading this file does not reveal the hub source.
+	token, uses it to fetch the hub over HTTPS, verifies the response with
+	SHA-256, and only then compiles it. The vault stores the hub encrypted at
+	rest; the client receives plaintext only after authentication. Reading
+	this file does not reveal the hub source.
 
 	The first run asks for an access key. The key is cached in
 	getgenv().SLIMHUB_KEY and in slimhub.key so queue_on_teleport runs do not
 	prompt again. The loader contains no signing secret; a leaked loader still
 	needs a valid key, and every token is bound to one place, user, and job.
 
-	Developer overrides:
-		getgenv().SLIMHUB_VAULT   = "http://127.0.0.1:8787"
-		getgenv().SLIMHUB_KEY     = "your-access-key"
-		getgenv().SLIMHUB_DRY_RUN = true
+	Pre-seed a key with getgenv().SLIMHUB_KEY. Set getgenv().SLIMHUB_DRY_RUN
+	to fetch and verify without compiling. The vault URL is pinned in this
+	production loader; use loader/slimhub-vault-loader.dev.luau for a mock.
 ]]
 
+-- pinned on purpose: script that runs before this loader must not be able to
+-- redirect it to a mock vault. the dev loader keeps the override.
 local VAULT = "https://slimhub-vault.vercel.app"
 local TAG = "[SLIMHUB]"
 local KEY_FILE = "slimhub.key"
 
 local genv = (getgenv and getgenv()) or _G
-if type(genv.SLIMHUB_VAULT) == "string" and genv.SLIMHUB_VAULT ~= "" then
-	VAULT = genv.SLIMHUB_VAULT
-end
 VAULT = tostring(VAULT):gsub("/+$", "")
 
 local function banner(text)
@@ -136,44 +136,172 @@ local function decodeJson(body)
 	return ok and type(data) == "table" and data or nil
 end
 
-local function sha256(data)
+local function digestHex(value)
+	if type(value) ~= "string" then
+		return nil
+	end
+	if #value == 64 then
+		return value:match("^[0-9a-fA-F]+$") and value:upper() or nil
+	end
+	if #value == 32 then
+		local parts = {}
+		for index = 1, 32 do
+			parts[index] = string.format("%02x", value:byte(index))
+		end
+		return table.concat(parts):upper()
+	end
+	return nil
+end
+
+local function tryHash(lib, data)
+	if type(lib) ~= "table" or type(lib.hash) ~= "function" then
+		return nil
+	end
+	local ok, digest = pcall(lib.hash, data, "sha256")
+	if ok then
+		local hex = digestHex(digest)
+		if hex then
+			return hex
+		end
+	end
+	ok, digest = pcall(lib.hash, "sha256", data)
+	if ok then
+		return digestHex(digest)
+	end
+	return nil
+end
+
+local function nativeSha256(data)
 	local lib = genv.crypt
 	if type(lib) ~= "table" and type(crypt) == "table" then
 		lib = crypt
 	end
-	if type(lib) == "table" and type(lib.hash) == "function" then
-		local ok, digest = pcall(lib.hash, data, "sha256")
-		if ok and type(digest) == "string" and #digest == 64 then
-			return digest:upper()
-		end
+	local hex = tryHash(lib, data)
+	if hex then
+		return hex
 	end
 	local syn = genv.syn
 	if type(syn) == "table" then
-		local synCrypt = syn.crypt
-		if type(synCrypt) == "table" and type(synCrypt.hash) == "function" then
-			local ok, digest = pcall(synCrypt.hash, data, "sha256")
-			if ok and type(digest) == "string" and #digest == 64 then
-				return digest:upper()
-			end
+		hex = tryHash(syn.crypt, data)
+		if hex then
+			return hex
 		end
 	end
 	return nil
 end
 
-local function adler32(data)
-	local a, b = 1, 0
-	local index, length = 1, #data
-	while index <= length do
-		local stop = math.min(index + 4095, length)
-		for byteIndex = index, stop do
-			a = a + data:byte(byteIndex)
-			b = b + a
-		end
-		a = a % 65521
-		b = b % 65521
-		index = stop + 1
+-- pure-lua fallback so a missing executor hash library cannot silently
+-- downgrade integrity to adler32. roughly 5 MB/s in luau.
+local SHA_MOD = 4294967296
+local SHA_K = {
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+	0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+	0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+	0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+	0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+	0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+	0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+	0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+	0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+}
+local band, bor, bxor, bnot = bit32.band, bit32.bor, bit32.bxor, bit32.bnot
+local rshift, lshift, rrotate = bit32.rshift, bit32.lshift, bit32.rrotate
+
+local function shaCompress(w, state)
+	local a, b, c, d = state[1], state[2], state[3], state[4]
+	local e, f, g, h = state[5], state[6], state[7], state[8]
+	for index = 1, 64 do
+		local s1 = bxor(bxor(rrotate(e, 6), rrotate(e, 11)), rrotate(e, 25))
+		local ch = bxor(band(e, f), band(bnot(e), g))
+		local temp1 = (h + s1 + ch + SHA_K[index] + w[index]) % SHA_MOD
+		local s0 = bxor(bxor(rrotate(a, 2), rrotate(a, 13)), rrotate(a, 22))
+		local maj = bxor(bxor(band(a, b), band(a, c)), band(b, c))
+		local temp2 = (s0 + maj) % SHA_MOD
+		h = g
+		g = f
+		f = e
+		e = (d + temp1) % SHA_MOD
+		d = c
+		c = b
+		b = a
+		a = (temp1 + temp2) % SHA_MOD
 	end
-	return string.format("%08x", (b % 65521) * 65536 + (a % 65521)):upper()
+	state[1] = (state[1] + a) % SHA_MOD
+	state[2] = (state[2] + b) % SHA_MOD
+	state[3] = (state[3] + c) % SHA_MOD
+	state[4] = (state[4] + d) % SHA_MOD
+	state[5] = (state[5] + e) % SHA_MOD
+	state[6] = (state[6] + f) % SHA_MOD
+	state[7] = (state[7] + g) % SHA_MOD
+	state[8] = (state[8] + h) % SHA_MOD
+end
+
+local function shaBlock(data, offset, w, state)
+	for index = 0, 15 do
+		local b1, b2, b3, b4 = string.byte(data, offset + index * 4, offset + index * 4 + 3)
+		w[index + 1] = bor(bor(bor(lshift(b1, 24), lshift(b2, 16)), lshift(b3, 8)), b4)
+	end
+	for index = 17, 64 do
+		local x = w[index - 15]
+		local y = w[index - 2]
+		local s0 = bxor(bxor(rrotate(x, 7), rrotate(x, 18)), rshift(x, 3))
+		local s1 = bxor(bxor(rrotate(y, 17), rrotate(y, 19)), rshift(y, 10))
+		w[index] = (w[index - 16] + s0 + w[index - 7] + s1) % SHA_MOD
+	end
+	shaCompress(w, state)
+end
+
+local function shaHex(value)
+	return string.format("%08x", value):upper()
+end
+
+local function pureSha256(data)
+	local state = {
+		0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+		0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+	}
+	local length = #data
+	local offset = 1
+	local w = {}
+	while offset + 63 <= length do
+		shaBlock(data, offset, w, state)
+		offset = offset + 64
+	end
+
+	local tail = string.sub(data, offset)
+	local bitLength = length * 8
+	local high = math.floor(bitLength / SHA_MOD)
+	local low = bitLength % SHA_MOD
+	local pad = (64 - ((#tail + 9) % 64)) % 64
+	tail = tail .. "\128" .. string.rep("\0", pad) .. string.char(
+		math.floor(high / 16777216) % 256,
+		math.floor(high / 65536) % 256,
+		math.floor(high / 256) % 256,
+		high % 256,
+		math.floor(low / 16777216) % 256,
+		math.floor(low / 65536) % 256,
+		math.floor(low / 256) % 256,
+		low % 256
+	)
+	local tailOffset = 1
+	while tailOffset <= #tail do
+		shaBlock(tail, tailOffset, w, state)
+		tailOffset = tailOffset + 64
+	end
+
+	return shaHex(state[1]) .. shaHex(state[2]) .. shaHex(state[3]) .. shaHex(state[4])
+		.. shaHex(state[5]) .. shaHex(state[6]) .. shaHex(state[7]) .. shaHex(state[8])
+end
+
+local function sha256(data)
+	return nativeSha256(data) or pureSha256(data)
 end
 
 -- keys are one line. pasted text sometimes carries a hash line or notes, so
@@ -462,7 +590,7 @@ local function parseVaultResponse(body)
 		return nil, "missing header"
 	end
 	first = first:gsub("\r$", "")
-	local sha, bytes, adler, build = first:match("^%-%-SLIMHUB%-VAULT (%x+) (%d+) (%x+) (%x+)$")
+	local sha, bytes, _adler, build = first:match("^%-%-SLIMHUB%-VAULT (%x+) (%d+) (%x+) (%x+)$")
 	if not sha then
 		return nil, "bad header"
 	end
@@ -471,15 +599,11 @@ local function parseVaultResponse(body)
 		return nil, string.format("size %d, expected %s", #rest, tostring(bytes))
 	end
 	local digest = sha256(rest)
-	if digest then
-		if digest ~= sha:upper() then
-			return nil, "sha256 mismatch"
-		end
-	else
-		local sum = adler32(rest)
-		if sum ~= adler:upper() then
-			return nil, "adler32 mismatch"
-		end
+	if not digest then
+		return nil, "sha256 unavailable"
+	end
+	if digest ~= sha:upper() then
+		return nil, "sha256 mismatch"
 	end
 	return rest, nil, build, sha
 end
