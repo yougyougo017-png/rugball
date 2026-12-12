@@ -7,10 +7,11 @@
 	rest; the client receives plaintext only after authentication. Reading
 	this file does not reveal the hub source.
 
-	The first run asks for an access key. The key is cached in
-	getgenv().SLIMHUB_KEY and in slimhub.key so queue_on_teleport runs do not
-	prompt again. The loader contains no signing secret; a leaked loader still
-	needs a valid key, and every token is bound to one place, user, and job.
+	The first run asks for an access key. Only the SHA-256 of the key is
+	cached, in getgenv().SLIMHUB_KEY and in slimhub.key, so queue_on_teleport
+	runs do not prompt again and the plaintext key is not left on disk. The
+	loader contains no signing secret; a leaked loader still needs a valid
+	key, and every token is bound to one place, user, and job.
 
 	Pre-seed a key with getgenv().SLIMHUB_KEY. Set getgenv().SLIMHUB_DRY_RUN
 	to fetch and verify without compiling. The vault URL is pinned in this
@@ -314,6 +315,25 @@ local function firstLine(value)
 	return line and line:match("^%s*(.-)%s*$") or nil
 end
 
+local function isSha256(value)
+	return type(value) == "string"
+		and #value == 64
+		and value:match("^[0-9a-fA-F]+$") ~= nil
+end
+
+-- accepts either a plaintext key or an already-cached hash and returns the
+-- SHA-256 the server expects. this keeps the plaintext key off disk and out
+-- of the request body.
+local function credentialHash(value)
+	if type(value) ~= "string" or value == "" then
+		return nil
+	end
+	if isSha256(value) then
+		return value:upper()
+	end
+	return sha256(value)
+end
+
 local function loadCachedKey()
 	local cached = firstLine(genv.SLIMHUB_KEY)
 	if cached and #cached >= 4 then
@@ -333,6 +353,12 @@ end
 
 local function saveCachedKey(key)
 	key = firstLine(key or "") or ""
+	if key ~= "" and not isSha256(key) then
+		key = sha256(key) or key
+	end
+	if isSha256(key) then
+		key = key:upper()
+	end
 	genv.SLIMHUB_KEY = key
 	pcall(writefile, KEY_FILE, key)
 end
@@ -456,7 +482,7 @@ local function promptForKey(message)
 	statusLabel.Size = UDim2.new(1, -36, 0, 18)
 	statusLabel.Position = UDim2.fromOffset(18, 176)
 	statusLabel.BackgroundTransparency = 1
-	statusLabel.Text = "the key is cached on this executor"
+	statusLabel.Text = "only the key hash is cached locally"
 	statusLabel.TextColor3 = Color3.fromRGB(90, 105, 89)
 	statusLabel.TextSize = 11
 	statusLabel.Font = Enum.Font.Gotham
@@ -502,7 +528,7 @@ local function promptForKey(message)
 end
 
 local function authenticate(key)
-	local keyHash = key and sha256(key) or nil
+	local keyHash = credentialHash(key)
 	local fields = {
 		place = place,
 		user = user,
@@ -534,6 +560,7 @@ local status, auth, raw
 if key then
 	status, auth, raw = authenticate(key)
 	if status == 200 and auth and auth.token then
+		saveCachedKey(key)
 		banner(string.format("key accepted | expires in %ss", tostring(auth.ttl or 600)))
 	elseif status == 0 then
 		warnLine("vault unreachable - " .. tostring(raw))
